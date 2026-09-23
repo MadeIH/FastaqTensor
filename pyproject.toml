@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=42", "wheel", "cmake>=3.18", "ninja", "torch>=2.0.0", "pybind11>=2.10.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fasta_tensor_loader"
+version = "0.1.0"
+description = "High-performance FASTA to PyTorch Tensor loader"
+requires-python = ">=3.8"
+dependencies = [
+    "torch>=2.0.0",
+    "numpy"
+]
