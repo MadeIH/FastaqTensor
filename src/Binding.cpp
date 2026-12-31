@@ -10,6 +10,10 @@
 namespace py = pybind11;
 
 PYBIND11_MODULE(fasta_tensor_loader, m) {
+    // Converting a torch::Tensor to Python dereferences type objects that only `import torch`
+    // initializes; without this, reading `rec.sequence` before importing torch segfaults.
+    py::module_::import("torch");
+
     m.doc() =
         "FASTA/FASTQ to PyTorch Tensor loader (plain and .gz, GIL-released).\n\n"
         "Set `parse_quality=False` when FASTQ Phred scores are not needed. Plain FASTA cut\n"
