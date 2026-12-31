@@ -1,7 +1,3 @@
-//
-// Created by made on 8/13/26.
-//
-
 #include "fasta_tensor_loader.hpp"
 #include "fasta_parser_core.hpp"
 
@@ -22,23 +18,32 @@ std::vector<GenomicSequence> load_fasta_tensors(
     parser_cfg.phred_offset = options.phred_offset;
     parser_cfg.skip_invalid_records = options.skip_invalid_records;
 
-    // Validate parser config early before querying CUDA or opening streams
     fasta_detail::validate_parser_config(parser_cfg);
+    if (options.device_index < 0) {
+        throw std::out_of_range(
+            "Invalid CUDA device_index=" + std::to_string(options.device_index) +
+            " (must be >= 0).");
+    }
 
-    const bool cuda_available = torch::cuda::is_available();
+    // Avoid initializing CUDA driver state on pure-CPU loads (safe in forked DataLoader workers).
+    const bool cuda_available =
+        (options.to_cuda || options.pinned_memory) ? torch::cuda::is_available() : false;
+
     torch::Device target_device(torch::kCPU);
     if (options.to_cuda) {
         if (cuda_available) {
             const int device_count = static_cast<int>(torch::cuda::device_count());
-            if (options.device_index < 0 || options.device_index >= device_count) {
+            if (options.device_index >= device_count) {
                 throw std::out_of_range(
                     "Invalid CUDA device_index=" + std::to_string(options.device_index) +
                     " (available CUDA devices: " + std::to_string(device_count) + ").");
             }
             target_device = torch::Device(torch::kCUDA, options.device_index);
         } else {
-            std::cerr << "[Warning] Requesting CUDA (device: " << options.device_index
-                      << "), runtime/driver not available. Falling back to CPU.\n";
+            const std::string warning =
+                "[Warning] Requesting CUDA (device: " + std::to_string(options.device_index) +
+                "), runtime/driver not available. Falling back to CPU.\n";
+            std::cerr << warning;
         }
     }
     const bool use_cuda = options.to_cuda && cuda_available;

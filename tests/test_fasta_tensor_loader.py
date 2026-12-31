@@ -158,7 +158,6 @@ def test_truncated_and_corrupted_gzip_raise(sample_fasta_gz: Path, tmp_path: Pat
 
 
 def test_fasta_plus_lines_and_mixed_format_attribution(tmp_path: Path):
-    # '+' line inside FASTA (both equal-length and unequal-length lines after '+')
     plus_eq = tmp_path / "plus_eq.fa"
     plus_eq.write_text(">c0\nACGT\n+notfastq\nGGGG\n", encoding="ascii")
     with pytest.raises(RuntimeError, match=r"Malformed FASTA record 'c0'.*unexpected '\+' line"):
@@ -169,7 +168,6 @@ def test_fasta_plus_lines_and_mixed_format_attribution(tmp_path: Path):
     with pytest.raises(RuntimeError, match=r"Malformed FASTA record 'c0'.*unexpected '\+' line"):
         ftl.load_fasta_tensors(plus_neq)
 
-    # FASTA followed by FASTQ must report mixed format at 'r1', never blaming 'c0'
     fa_then_fq = tmp_path / "fa_then_fq.fa"
     fa_then_fq.write_text(">c0\nACGT\n@r1\nTGCA\n+\nIIII\n", encoding="ascii")
     with pytest.raises(RuntimeError) as exc_info:
@@ -179,7 +177,6 @@ def test_fasta_plus_lines_and_mixed_format_attribution(tmp_path: Path):
     assert "FASTQ record 'r1'" in msg
     assert "'c0'" not in msg
 
-    # FASTQ followed by FASTA must report mixed format at 'c1'
     fq_then_fa = tmp_path / "fq_then_fa.fq"
     fq_then_fa.write_text("@r0\nACGT\n+\nIIII\n>c1\nTGCA\n", encoding="ascii")
     with pytest.raises(RuntimeError) as exc_info2:
@@ -189,7 +186,6 @@ def test_fasta_plus_lines_and_mixed_format_attribution(tmp_path: Path):
     assert "FASTA record 'c1'" in msg2
     assert "'r0'" not in msg2
 
-    # Truncated FASTQ (mid-sequence and mid-quality) and dangling header at EOF
     trunc_seq = tmp_path / "trunc_seq.fq"
     trunc_seq.write_text("@r0\nACGT\n+\nIIII\n@r1\nACGT", encoding="ascii")
     with pytest.raises(RuntimeError, match="Truncated or malformed FASTQ.*'r1'"):
@@ -204,6 +200,33 @@ def test_fasta_plus_lines_and_mixed_format_attribution(tmp_path: Path):
     dangling.write_text(">c0\nACGT\n>", encoding="ascii")
     with pytest.raises(RuntimeError, match="Truncated record header"):
         ftl.load_fasta_tensors(dangling)
+
+
+def test_crlf_strict_framing_and_device_validation(sample_fasta: Path, tmp_path: Path):
+    with pytest.raises(IndexError, match="device_index"):
+        ftl.load_fasta_tensors(sample_fasta, ftl.FastaLoadOptions(device_index=-1))
+
+    crlf_fa = tmp_path / "crlf.fa"
+    crlf_fa.write_bytes(b"\xef\xbb\xbf>chr1 \r\n\r\nACGT\r\n")
+    rec = ftl.load_fasta_tensors(crlf_fa)[0]
+    assert rec.id == "chr1"
+    assert rec.comment == ""
+    assert rec.sequence.tolist() == [0, 1, 2, 3]
+
+    html_fa = tmp_path / "404.fa"
+    html_fa.write_bytes(b"<html>\nACGT\n")
+    with pytest.raises(RuntimeError, match="unexpected non-header content"):
+        ftl.load_fasta_tensors(html_fa)
+
+    extra_qual = tmp_path / "extra_qual.fq"
+    extra_qual.write_bytes(b"@r1\nACGT\n+\nIIII\nGGGG\n@r2\nTGCA\n+\nIIII\n")
+    with pytest.raises(RuntimeError, match="unexpected trailing content after quality string"):
+        ftl.load_fasta_tensors(extra_qual)
+
+    dangling_nl = tmp_path / "dangling_nl.fa"
+    dangling_nl.write_bytes(b">c0\nACGT\n>\n")
+    with pytest.raises(RuntimeError, match="empty record identifier"):
+        ftl.load_fasta_tensors(dangling_nl)
 
 
 def test_invalid_iupac_and_skip_invalid_records(tmp_path: Path):
@@ -247,7 +270,7 @@ def test_cuda_and_pinned_memory_transfer(sample_fastq_gz: Path):
     try:
         opts = ftl.FastaLoadOptions(to_cuda=True, pinned_memory=True, non_blocking_dma=True)
         results = ftl.load_fasta_tensors(sample_fastq_gz, opts)
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(opts.device_index)
         assert len(results) == 2
         for rec in results:
             assert rec.sequence.is_cuda

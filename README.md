@@ -56,8 +56,8 @@ for rec in records:
 
 ### Detected Errors (raises `RuntimeError` / `std::runtime_error`)
 - **Gzip corruption & mid-member truncation:** Corrupt deflate streams, CRC32/ISIZE mismatches, and `.gz` files cut mid-stream (`Z_BUF_ERROR` checked on every `gzread` call).
-- **Malformed or truncated FASTQ:** `@` records missing `+` or quality lines, `len(quality) != len(sequence)`, or quality bytes outside `[phred_offset, 126]`.
-- **Malformed FASTA & mixed formats:** FASTA (`>`) records containing unexpected `+` lines, dangling `>`/`@` headers at EOF, and files mixing FASTA and FASTQ records.
+- **Malformed or truncated FASTQ:** `@` records missing `+` or quality lines, `len(quality) != len(sequence)`, extra trailing lines after a quality block, or quality bytes outside `[phred_offset, 126]`.
+- **Malformed FASTA, framing & mixed formats:** Empty record identifiers (`>\n`, `@\n`), non-whitespace bytes before/between records (e.g., HTML error pages or head-truncated files), FASTA (`>`) records containing unexpected `+` lines, dangling `>`/`@` headers at EOF, and files mixing FASTA and FASTQ records.
 
 ### Inherent Undetectable Truncation Cases
 Because of FASTA and RFC 1952 gzip framing rules, three external truncation/corruption shapes cannot be detected by the parser alone and require out-of-band checksums (e.g., `sha256sum` / `md5sum`):

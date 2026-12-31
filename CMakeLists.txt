@@ -14,6 +14,11 @@ option(FASTA_BUILD_PYTHON "Build pybind11 Python extension module" ON)
 option(FASTA_BUILD_CLI "Build standalone fasta_loader CLI executable" ON)
 option(FASTA_BUILD_TESTS "Build standalone C++ parser unit tests" ON)
 
+set(_FASTA_WARN_FLAGS "")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(_FASTA_WARN_FLAGS -Wall -Wextra -Wpedantic)
+endif()
+
 find_package(ZLIB REQUIRED)
 
 if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
@@ -27,8 +32,7 @@ if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
 
     find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
 
-    # Support NixOS split CUDA packages (where nvcc, cuda_runtime.h, and cublas_v2.h
-    # may live in separate /nix/store derivations unless merged via symlinkJoin).
+    # NixOS split CUDA packages place headers/libs across separate store paths.
     find_path(_FASTA_CUDA_RUNTIME_INC NAMES cuda_runtime.h
         HINTS ENV CUDAToolkit_ROOT ENV CUDA_HOME ENV CUDA_PATH
         PATH_SUFFIXES include
@@ -36,7 +40,7 @@ if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
     if(_FASTA_CUDA_RUNTIME_INC)
         get_filename_component(_FASTA_CUDART_ROOT "${_FASTA_CUDA_RUNTIME_INC}" DIRECTORY)
         if(NOT DEFINED CUDAToolkit_TARGET_DIR OR NOT EXISTS "${CUDAToolkit_TARGET_DIR}/include/cuda_runtime.h")
-            set(CUDAToolkit_TARGET_DIR "${_FASTA_CUDART_ROOT}" CACHE PATH "CUDA target directory containing include/cuda_runtime.h" FORCE)
+            set(CUDAToolkit_TARGET_DIR "${_FASTA_CUDART_ROOT}" CACHE PATH "CUDA target directory" FORCE)
         endif()
         set(CUDA_TOOLKIT_INCLUDE "${_FASTA_CUDA_RUNTIME_INC}" CACHE PATH "CUDA toolkit include directory" FORCE)
     endif()
@@ -68,16 +72,21 @@ if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
     endif()
 
     find_package(Torch REQUIRED)
-    # Prevent a missing optional NVRTC path from injecting a -NOTFOUND token into TORCH_LIBRARIES
     if(TORCH_LIBRARIES)
         list(FILTER TORCH_LIBRARIES EXCLUDE REGEX ".*-NOTFOUND$")
+    endif()
+
+    # Split Nix derivations store libtorch outside TORCH_INSTALL_PREFIX.
+    set(_FASTA_TORCH_LIB_DIR "${TORCH_INSTALL_PREFIX}/lib")
+    if(TORCH_LIBRARY)
+        get_filename_component(_FASTA_TORCH_LIB_DIR "${TORCH_LIBRARY}" DIRECTORY)
     endif()
 
     if(NOT DEFINED _GLIBCXX_USE_CXX11_ABI)
         if(TORCH_CXX_FLAGS MATCHES "_GLIBCXX_USE_CXX11_ABI=([01])")
             set(PYTORCH_ABI_VALUE ${CMAKE_MATCH_1})
             add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=${PYTORCH_ABI_VALUE})
-            message(STATUS "ABI C++11 detectado desde TORCH_CXX_FLAGS: ${PYTORCH_ABI_VALUE}")
+            message(STATUS "Detected _GLIBCXX_USE_CXX11_ABI=${PYTORCH_ABI_VALUE} from TORCH_CXX_FLAGS")
         endif()
     endif()
 
@@ -89,8 +98,11 @@ if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
+    )
+
+    target_compile_options(fasta_tensor_loader_core
         PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            $<$<COMPILE_LANGUAGE:CXX>:${_FASTA_WARN_FLAGS}>
     )
 
     target_link_libraries(fasta_tensor_loader_core
@@ -102,9 +114,20 @@ if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
 
     if(FASTA_BUILD_PYTHON)
         find_package(pybind11 REQUIRED)
-        find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH)
+        find_library(TORCH_PYTHON_LIBRARY torch_python
+            PATHS "${_FASTA_TORCH_LIB_DIR}" "${TORCH_INSTALL_PREFIX}/lib"
+            NO_DEFAULT_PATH
+        )
+        if(NOT TORCH_PYTHON_LIBRARY)
+            message(FATAL_ERROR "Unable to locate libtorch_python in '${_FASTA_TORCH_LIB_DIR}' or '${TORCH_INSTALL_PREFIX}/lib'.")
+        endif()
 
         pybind11_add_module(fasta_tensor_loader MODULE src/Binding.cpp)
+
+        target_compile_options(fasta_tensor_loader
+            PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:${_FASTA_WARN_FLAGS}>
+        )
 
         target_link_libraries(fasta_tensor_loader
             PRIVATE
@@ -114,13 +137,18 @@ if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
 
         set_target_properties(fasta_tensor_loader PROPERTIES
             BUILD_WITH_INSTALL_RPATH TRUE
-            INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+            INSTALL_RPATH "${_FASTA_TORCH_LIB_DIR}"
         )
     endif()
 
     if(FASTA_BUILD_CLI)
         add_executable(fasta_loader
             app/main.cpp
+        )
+
+        target_compile_options(fasta_loader
+            PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:${_FASTA_WARN_FLAGS}>
         )
 
         target_link_libraries(fasta_loader
@@ -130,7 +158,7 @@ if(FASTA_BUILD_PYTHON OR FASTA_BUILD_CLI)
 
         set_target_properties(fasta_loader PROPERTIES
             BUILD_WITH_INSTALL_RPATH TRUE
-            INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+            INSTALL_RPATH "${_FASTA_TORCH_LIB_DIR}"
         )
     endif()
 endif()
@@ -142,6 +170,10 @@ if(FASTA_BUILD_TESTS)
     target_include_directories(fasta_parser_core_test
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_compile_options(fasta_parser_core_test
+        PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:${_FASTA_WARN_FLAGS}>
     )
     target_link_libraries(fasta_parser_core_test
         PRIVATE

@@ -1,6 +1,3 @@
-//
-// Created by made on 9/10/26.
-//
 #include "fasta_tensor_loader.hpp"
 
 #include <chrono>
@@ -151,13 +148,16 @@ int main(int argc, char** argv) {
 
         std::vector<GenomicSequence> contigs = load_fasta_tensors(filepath, options);
 
-        // Ensure asynchronous H2D DMA transfers complete before stopping the timer.
         if (options.to_cuda && torch::cuda::is_available()) {
-            torch::cuda::synchronize();
+            torch::cuda::synchronize(options.device_index);
         }
 
         const auto end_time = std::chrono::steady_clock::now();
         const std::chrono::duration<double, std::milli> elapsed_ms = end_time - start_time;
+
+        if (contigs.empty()) {
+            throw std::runtime_error("No valid sequences found in file: " + filepath);
+        }
 
         int64_t total_bases = 0;
         int64_t total_ambiguous = 0;

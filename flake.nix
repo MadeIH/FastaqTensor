@@ -1,5 +1,5 @@
 {
-  description = "Tensor from fasta with pytorch";
+  description = "FASTA/FASTQ to PyTorch tensor loader";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -21,6 +21,18 @@
         setuptools
         wheel
         pybind11
+        pytest
+        numpy
+      ]);
+
+      cpuTorch = pkgs.python313Packages.torch;
+
+      cpuPythonEnv = pkgs.python313.withPackages (ps: with ps; [
+        torch
+        setuptools
+        wheel
+        pybind11
+        pytest
         numpy
       ]);
 
@@ -53,38 +65,46 @@
       ];
 
       commonShellHook = ''
-        export CC=${pkgs.gcc13Stdenv.cc}/bin/gcc
-        export CXX=${pkgs.gcc13Stdenv.cc}/bin/g++
-        export TORCH_CMAKE_DIR=$(${pythonEnv}/bin/python -c 'import torch.utils; print(torch.utils.cmake_prefix_path)')
+        export CC="${pkgs.gcc13Stdenv.cc}/bin/gcc"
+        export CXX="${pkgs.gcc13Stdenv.cc}/bin/g++"
+        export Python3_ROOT_DIR="${pythonEnv}"
+        export TORCH_CMAKE_DIR="$(${pythonEnv}/bin/python -c 'import torch.utils; print(torch.utils.cmake_prefix_path)')"
         export Torch_DIR="$TORCH_CMAKE_DIR/Torch"
-        export TORCH_LIB_DIR=$(python -c 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "lib"))')
-        export PYBIND11_CMAKE_DIR=$(python -c 'import pybind11; print(pybind11.get_cmake_dir())')
+        export TORCH_LIB_DIR="$(${pythonEnv}/bin/python -c 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "lib"))')"
+        export PYBIND11_CMAKE_DIR="$(${pythonEnv}/bin/python -c 'import pybind11; print(pybind11.get_cmake_dir())')"
         export pybind11_DIR="$PYBIND11_CMAKE_DIR"
-        export LD_LIBRARY_PATH=$TORCH_LIB_DIR:$LD_LIBRARY_PATH
-        export CMAKE_PREFIX_PATH="$TORCH_CMAKE_DIR:$PYBIND11_CMAKE_DIR:$CMAKE_PREFIX_PATH"
-        echo -e "entorno de complilacion de cpp (gcc~13)"
+        export LD_LIBRARY_PATH="$TORCH_LIB_DIR''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export CMAKE_PREFIX_PATH="$TORCH_CMAKE_DIR:$PYBIND11_CMAKE_DIR''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
       '';
     in
     {
       devShells.${system} = {
-
-        # CPU env
-        # Uso: nix develop .#cpu
-
-        cpu = pkgs.mkShell.override { stdenv = pkgs.gcc13Stdenv; } {
-          buildInputs = commonBuildInputs;
+        # Default stdenv matches the binary-cached CPU torch's libstdc++.
+        cpu = pkgs.mkShell {
+          buildInputs = with pkgs; [
+            cpuPythonEnv
+            cpuTorch.dev
+            cpuTorch.cxxdev
+            cmake
+            ninja
+            zlib
+            gdb
+          ];
 
           shellHook = ''
-            ${commonShellHook}
-            export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:$TORCH_LIB_DIR:$LD_LIBRARY_PATH"
-            export LD_LIBRARY_PATH="$TORCH_LIB_DIR:$LD_LIBRARY_PATH"
-            export CUDA_VISIBLE_DEVICES=""
-            echo "[fasta_tensor_loader] Entorno CPU activo (GCC 13 + LibTorch via torch-bin)"
+            export CC="${pkgs.stdenv.cc}/bin/gcc"
+            export CXX="${pkgs.stdenv.cc}/bin/g++"
+            export Python3_ROOT_DIR="${cpuPythonEnv}"
+            export TORCH_CMAKE_DIR="${cpuTorch.dev}/share/cmake"
+            export Torch_DIR="$TORCH_CMAKE_DIR/Torch"
+            export TORCH_LIB_DIR="${cpuTorch.lib}/lib"
+            export PYBIND11_CMAKE_DIR="$(${cpuPythonEnv}/bin/python -c 'import pybind11; print(pybind11.get_cmake_dir())')"
+            export pybind11_DIR="$PYBIND11_CMAKE_DIR"
+            export CMAKE_PREFIX_PATH="$TORCH_CMAKE_DIR:$PYBIND11_CMAKE_DIR''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+            export LD_LIBRARY_PATH="$TORCH_LIB_DIR:${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            echo "[fasta_tensor_loader] CPU devShell active (GCC ${pkgs.stdenv.cc.version} + CPU LibTorch)"
           '';
         };
-
-        # 2. Entorno con aceleración GPU (Workstation NVIDIA + CUDA)
-        # Uso: nix develop .#gpu (o simplemente `nix develop`)
 
         gpu = pkgs.mkShell.override { stdenv = pkgs.gcc13Stdenv; } {
           buildInputs = commonBuildInputs ++ [ cudaEnv ] ++ cudaPackagesList;
@@ -95,26 +115,26 @@
             export CUDA_PATH="${cudaEnv}"
             export CUDAToolkit_ROOT="${cudaEnv}"
             export CUDAHOSTCXX="$CXX"
-            export CMAKE_PREFIX_PATH="${cudaEnv}:$CMAKE_PREFIX_PATH"
+            export CMAKE_PREFIX_PATH="${cudaEnv}''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
             NVIDIA_HOST_DIR="$PWD/.nix-nvidia-libs"
             mkdir -p "$NVIDIA_HOST_DIR"
+            rm -f "$NVIDIA_HOST_DIR"/lib*.so*
             for dir in /usr/lib64 /usr/lib/x86_64-linux-gnu; do
               if [ -d "$dir" ]; then
-               for lib in \
-                   "$dir"/libcuda.so* \
-                   "$dir"/libnvidia-ml.so* \
-                   "$dir"/libnvidia-ptxjitcompiler.so* \
-                   "$dir"/libnvidia-fatbinaryloader.so*; do
-                 [ -e "$lib" ] && ln -sf "$lib" "$NVIDIA_HOST_DIR/"
-              done
-            fi
-          done
-            export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:/run/opengl-driver/lib:$NVIDIA_HOST_DIR:${cudaEnv}/lib:$TORCH_LIB_DIR:$LD_LIBRARY_PATH"
-            echo "[fasta_tensor_loader] Entorno GPU/CUDA activo (GCC 13 + CUDA + LibTorch)"
+                for lib in \
+                    "$dir"/libcuda.so* \
+                    "$dir"/libnvidia-ml.so* \
+                    "$dir"/libnvidia-ptxjitcompiler.so* \
+                    "$dir"/libnvidia-fatbinaryloader.so*; do
+                  [ -e "$lib" ] && ln -sf "$lib" "$NVIDIA_HOST_DIR/"
+                done
+              fi
+            done
+            export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:/run/opengl-driver/lib:$NVIDIA_HOST_DIR:${cudaEnv}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            echo "[fasta_tensor_loader] GPU/CUDA devShell active (GCC 13 + CUDA + LibTorch)"
           '';
         };
 
-        # default profile
         default = self.devShells.${system}.gpu;
       };
     };

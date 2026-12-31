@@ -1,6 +1,5 @@
 [build-system]
-# Note: To guarantee C++ ABI compatibility with your already-installed PyTorch wheel,
-# prefer `pip install --no-build-isolation .` when building from source.
+# Build with `pip install --no-build-isolation .` to match your installed PyTorch C++ ABI.
 requires = ["setuptools>=42", "wheel", "cmake>=3.18", "ninja", "torch>=2.0.0", "pybind11>=2.10.0"]
 build-backend = "setuptools.build_meta"
 

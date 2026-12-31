@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,7 +33,7 @@ constexpr int8_t ORD_INVALID = 5;
 constexpr std::array<int8_t, 256> create_ascii_lut(bool rna_mode) {
     alignas(64) std::array<int8_t, 256> lut{};
     for (size_t i = 0; i < 256; ++i) {
-        lut[i] = ORD_INVALID; // default: not a recognized IUPAC code
+        lut[i] = ORD_INVALID;
     }
     lut['A'] = lut['a'] = 0;
     lut['C'] = lut['c'] = 1;
@@ -55,8 +56,6 @@ constexpr std::array<int8_t, 256> create_ascii_lut(bool rna_mode) {
 inline constexpr auto ASCII_TO_ORDINAL_RNA = create_ascii_lut(true);
 inline constexpr auto ASCII_TO_ORDINAL_DNA_STRICT = create_ascii_lut(false);
 
-// Per-invocation stream wrapper so gzip truncation and read errors are captured
-// on every gzread() call with zero shared/global mutable state (thread-safe).
 struct CheckedGzStream {
     gzFile fp = nullptr;
     bool truncated = false;
@@ -158,10 +157,9 @@ inline void validate_parser_config(const ParserConfig& cfg) {
     }
 }
 
-// Generic, zero-copy-to-destination FASTA/FASTQ parser.
-// `allocate_fn(int64_t seq_len, bool has_quality, bool has_soft_mask) -> RecordBuffers`
-// `commit_fn(ParsedRecordMeta&& meta, bool keep)` is invoked for each non-empty record;
-// if `keep` is false, the record exceeded max_invalid_fraction with skip_invalid_records=true.
+// Streaming FASTA/FASTQ parser writing directly into caller-allocated destination buffers.
+// `allocate_fn(seq_len, has_quality, has_soft_mask) -> RecordBuffers`
+// `commit_fn(ParsedRecordMeta&&, bool keep)` receives `keep=false` for skipped invalid records.
 template <typename AllocateFn, typename CommitFn>
 size_t parse_fasta_fastq_stream(
     const std::string& filepath,
@@ -179,12 +177,42 @@ size_t parse_fasta_fastq_stream(
     gz_stream.fp = fp.get();
 
     UniqueKseq seq(kseq_init(&gz_stream));
-    if (!seq) {
-        throw std::runtime_error("Resource Allocation Failure: Failed to initialize kseq_t state.");
+    if (!seq || !seq->f || !seq->f->buf) {
+        throw std::bad_alloc();
     }
+
+    auto check_stream_health = [&](bool check_eof_err) {
+        if (gz_stream.last_error != Z_OK) {
+            int final_err = Z_OK;
+            const char* final_msg = gzerror(fp.get(), &final_err);
+            const std::string detail = !gz_stream.error_msg.empty()
+                                           ? gz_stream.error_msg
+                                           : (final_msg != nullptr ? std::string(final_msg)
+                                                                   : std::string("unknown zlib error"));
+            throw std::runtime_error(
+                "Stream read / decompression error in file '" + filepath + "': " + detail);
+        }
+        if (gz_stream.truncated) {
+            const std::string detail = !gz_stream.error_msg.empty()
+                                           ? gz_stream.error_msg
+                                           : std::string("unexpected end of file");
+            throw std::runtime_error(
+                "Truncated gzip stream in file '" + filepath + "': " + detail);
+        }
+        if (check_eof_err) {
+            int final_err = Z_OK;
+            const char* final_msg = gzerror(fp.get(), &final_err);
+            if (final_err != Z_OK && final_err != Z_STREAM_END) {
+                throw std::runtime_error(
+                    "Stream error at EOF in file '" + filepath + "': " +
+                    (final_msg != nullptr ? std::string(final_msg) : std::string("unknown zlib error")));
+            }
+        }
+    };
 
     const auto& lut = cfg.rna_mode ? ASCII_TO_ORDINAL_RNA : ASCII_TO_ORDINAL_DNA_STRICT;
 
+    bool at_stream_start = true;
     bool has_format = false;
     bool expected_is_fastq = false;
     size_t accepted_records = 0;
@@ -193,12 +221,36 @@ size_t parse_fasta_fastq_stream(
     bool header_consumed_before_eof = false;
 
     while (true) {
-        // Pre-advance to the next '>' or '@' header character exactly as kseq_read does
-        // when last_char == 0, so we know this record's own opening header character
-        // ('>' vs '@') before kseq_read potentially overwrites last_char with lookahead.
+        // Capture this record's opening '>' or '@' before kseq_read overwrites last_char
+        // with the next record's lookahead header, while rejecting non-whitespace garbage.
         if (seq->last_char == 0) {
-            int c = 0;
-            while ((c = ks_getc(seq->f)) >= 0 && c != '>' && c != '@') {
+            int c = ks_getc(seq->f);
+            if (at_stream_start && c == 0xEF) {
+                const int b1 = ks_getc(seq->f);
+                const int b2 = ks_getc(seq->f);
+                check_stream_health(false);
+                if (b1 != 0xBB || b2 != 0xBF) {
+                    throw std::runtime_error(
+                        "Malformed FASTA/FASTQ file '" + filepath +
+                        "': unexpected non-header content before first '>' or '@' record.");
+                }
+                c = ks_getc(seq->f);
+            }
+            at_stream_start = false;
+
+            while (c >= 0 && c != '>' && c != '@') {
+                if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+                    check_stream_health(false);
+                    if (!has_format) {
+                        throw std::runtime_error(
+                            "Malformed FASTA/FASTQ file '" + filepath +
+                            "': unexpected non-header content before first '>' or '@' record.");
+                    }
+                    throw std::runtime_error(
+                        "Malformed FASTQ file '" + filepath +
+                        "': unexpected trailing content after quality string.");
+                }
+                c = ks_getc(seq->f);
             }
             if (c < 0) {
                 kseq_ret = c;
@@ -206,10 +258,13 @@ size_t parse_fasta_fastq_stream(
                 break;
             }
             seq->last_char = c;
+        } else {
+            at_stream_start = false;
         }
 
         active_header_char = seq->last_char;
         kseq_ret = kseq_read(seq.get());
+        check_stream_health(false);
         if (kseq_ret < 0) {
             if (kseq_ret == -1) {
                 header_consumed_before_eof = true;
@@ -219,12 +274,10 @@ size_t parse_fasta_fastq_stream(
 
         const bool header_is_fastq = (active_header_char == '@');
         const bool record_is_fastq = (seq->is_fastq != 0);
-        const std::string_view record_id_view(
-            seq->name.s != nullptr ? seq->name.s : "", seq->name.l);
+        const std::string_view record_id_view =
+            (seq->name.s != nullptr) ? std::string_view(seq->name.s, seq->name.l)
+                                     : std::string_view{};
 
-        // 1. Check cross-record format consistency against this record's opening header
-        //    ('>' vs '@') so mixed files report the offending record rather than blaming
-        //    the preceding record.
         if (has_format && header_is_fastq != expected_is_fastq) {
             throw std::runtime_error(
                 "Mixed FASTA/FASTQ format in '" + filepath + "': encountered " +
@@ -234,14 +287,17 @@ size_t parse_fasta_fastq_stream(
                 (expected_is_fastq ? "FASTQ" : "FASTA") + " file.");
         }
 
-        // 2. Check single-record header vs. body consistency:
-        //    - FASTA ('>') record where kseq encountered a '+' line and treated it as FASTQ.
+        if (record_id_view.empty()) {
+            throw std::runtime_error(
+                std::string("Malformed ") + (header_is_fastq ? "FASTQ" : "FASTA") +
+                " record header (empty record identifier) in '" + filepath + "'.");
+        }
+
         if (!header_is_fastq && record_is_fastq) {
             throw std::runtime_error(
                 "Malformed FASTA record '" + std::string(record_id_view) + "' in '" +
                 filepath + "': encountered unexpected '+' line inside '>' FASTA record.");
         }
-        //    - FASTQ ('@') record that ended before its '+' separator/quality block.
         if (header_is_fastq && !record_is_fastq) {
             throw std::runtime_error(
                 "Truncated or malformed FASTQ record (missing '+' separator/quality string) in '" +
@@ -253,15 +309,22 @@ size_t parse_fasta_fastq_stream(
             expected_is_fastq = header_is_fastq;
         }
 
-        // When a FASTA record ends at EOF (or stream error), kseq_read leaves this
-        // record's own '>' in seq->last_char rather than clearing it. Resetting it
-        // here (before any empty-record `continue`) guarantees seq->last_char != 0
-        // iff kseq_read consumed a real lookahead '>' or '@' for a subsequent record.
+        // kseq_read leaves the current FASTA record's '>' in last_char at EOF; clear it so
+        // last_char != 0 strictly indicates a lookahead header for a following record.
         if (!record_is_fastq && (ks_eof(seq->f) || ks_err(seq->f))) {
             seq->last_char = 0;
         }
 
-        const int64_t seq_len = static_cast<int64_t>(seq->seq.l);
+        const char* raw_seq_ptr = seq->seq.s;
+        int64_t seq_len = static_cast<int64_t>(seq->seq.l);
+        // kseq.h only strips trailing '\r' when str->l > 1, leaving a leading '\r'
+        // when a FASTA record starts with an empty CRLF line.
+        if (!record_is_fastq) {
+            while (seq_len > 0 && raw_seq_ptr[0] == '\r') {
+                ++raw_seq_ptr;
+                --seq_len;
+            }
+        }
         if (seq_len == 0) {
             continue;
         }
@@ -274,8 +337,12 @@ size_t parse_fasta_fastq_stream(
 
         const bool decode_quality = record_is_fastq && cfg.parse_quality;
         RecordBuffers bufs = allocate_fn(seq_len, decode_quality, cfg.track_soft_mask);
+        if (bufs.sequence == nullptr ||
+            (decode_quality && bufs.quality == nullptr) ||
+            (cfg.track_soft_mask && bufs.soft_mask == nullptr)) {
+            throw std::runtime_error("Allocation callback returned a null destination buffer.");
+        }
 
-        const char* raw_seq_ptr = seq->seq.s;
         int8_t* raw_tensor_ptr = bufs.sequence;
         bool* raw_mask_ptr = cfg.track_soft_mask ? bufs.soft_mask : nullptr;
 
@@ -301,23 +368,6 @@ size_t parse_fasta_fastq_stream(
             }
         }
 
-        if (decode_quality) {
-            const char* raw_qual_ptr = seq->qual.s;
-            uint8_t* dst_qual_ptr = bufs.quality;
-            const unsigned char offset = static_cast<unsigned char>(cfg.phred_offset);
-            for (int64_t i = 0; i < seq_len; ++i) {
-                const unsigned char raw_q = static_cast<unsigned char>(raw_qual_ptr[i]);
-                if (raw_q < offset || raw_q > 126) {
-                    throw std::runtime_error(
-                        "Invalid FASTQ quality byte (ASCII " + std::to_string(raw_q) +
-                        ") at position " + std::to_string(i) + " in record '" +
-                        std::string(record_id_view) +
-                        "' for phred_offset=" + std::to_string(cfg.phred_offset) + ".");
-                }
-                dst_qual_ptr[i] = static_cast<uint8_t>(raw_q - offset);
-            }
-        }
-
         const double invalid_fraction =
             static_cast<double>(invalid_count) / static_cast<double>(seq_len);
         if (invalid_fraction > cfg.max_invalid_fraction) {
@@ -336,10 +386,31 @@ size_t parse_fasta_fastq_stream(
                 "Raise FastaLoadOptions.max_invalid_fraction or set skip_invalid_records=true.");
         }
 
+        if (decode_quality) {
+            const char* raw_qual_ptr = seq->qual.s;
+            uint8_t* dst_qual_ptr = bufs.quality;
+            const unsigned char offset = static_cast<unsigned char>(cfg.phred_offset);
+            for (int64_t i = 0; i < seq_len; ++i) {
+                const unsigned char raw_q = static_cast<unsigned char>(raw_qual_ptr[i]);
+                if (raw_q < offset || raw_q > 126) {
+                    throw std::runtime_error(
+                        "Invalid FASTQ quality byte (ASCII " + std::to_string(raw_q) +
+                        ") at position " + std::to_string(i) + " in record '" +
+                        std::string(record_id_view) +
+                        "' for phred_offset=" + std::to_string(cfg.phred_offset) + ".");
+                }
+                dst_qual_ptr[i] = static_cast<uint8_t>(raw_q - offset);
+            }
+        }
+
         ParsedRecordMeta meta;
         meta.id.assign(record_id_view.data(), record_id_view.size());
         if (seq->comment.l > 0 && seq->comment.s != nullptr) {
-            meta.comment.assign(seq->comment.s, seq->comment.l);
+            std::string_view comment_view(seq->comment.s, seq->comment.l);
+            while (!comment_view.empty() && comment_view.back() == '\r') {
+                comment_view.remove_suffix(1);
+            }
+            meta.comment.assign(comment_view.data(), comment_view.size());
         }
         meta.length = seq_len;
         meta.is_fastq = record_is_fastq;
@@ -350,37 +421,14 @@ size_t parse_fasta_fastq_stream(
         ++accepted_records;
     }
 
-    // Check underlying stream / decompression errors first so transport corruption
-    // is never masked by higher-level record diagnostics.
-    if (kseq_ret == -3 || gz_stream.last_error != Z_OK) {
-        int final_err = Z_OK;
-        const char* final_msg = gzerror(fp.get(), &final_err);
-        const std::string detail = !gz_stream.error_msg.empty()
-                                       ? gz_stream.error_msg
-                                       : (final_msg != nullptr ? std::string(final_msg)
-                                                               : std::string("unknown zlib error"));
-        throw std::runtime_error(
-            "Stream read / decompression error in file '" + filepath + "': " + detail);
-    }
-    if (gz_stream.truncated) {
-        const std::string detail = !gz_stream.error_msg.empty()
-                                       ? gz_stream.error_msg
-                                       : std::string("unexpected end of file");
-        throw std::runtime_error(
-            "Truncated gzip stream in file '" + filepath + "': " + detail);
-    }
-
-    int final_err = Z_OK;
-    const char* final_msg = gzerror(fp.get(), &final_err);
-    if (final_err != Z_OK && final_err != Z_STREAM_END) {
-        throw std::runtime_error(
-            "Stream error at EOF in file '" + filepath + "': " +
-            (final_msg != nullptr ? std::string(final_msg) : std::string("unknown zlib error")));
+    check_stream_health(true);
+    if (kseq_ret == -3) {
+        throw std::runtime_error("Stream read / decompression error in file '" + filepath + "'.");
     }
 
     if (kseq_ret == -2) {
-        const std::string rec_id(
-            seq->name.s != nullptr ? seq->name.s : "", seq->name.l);
+        const std::string rec_id =
+            (seq->name.s != nullptr) ? std::string(seq->name.s, seq->name.l) : std::string{};
         if (has_format && (active_header_char == '@') != expected_is_fastq) {
             throw std::runtime_error(
                 "Mixed FASTA/FASTQ format in '" + filepath + "': encountered " +
@@ -409,6 +457,11 @@ size_t parse_fasta_fastq_stream(
             "Truncated record header ('" +
             std::string(1, static_cast<char>(active_header_char)) +
             "' at end of file) in '" + filepath + "'.");
+    }
+
+    if (kseq_ret < -1) {
+        throw std::runtime_error(
+            "Unexpected parser failure (" + std::to_string(kseq_ret) + ") in '" + filepath + "'.");
     }
 
     if (accepted_records == 0) {

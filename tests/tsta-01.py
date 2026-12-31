@@ -56,7 +56,7 @@ def test_loader_roundtrip(fasta_path: str, use_cuda: bool = False) -> None:
         start_time = time.perf_counter()
         results = ftl.load_fasta_tensors(fasta_path, opts)
         if opts.to_cuda:
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(opts.device_index)
         elapsed = time.perf_counter() - start_time
         print(f"[+] Loaded {len(results)} records in {elapsed:.4f}s.")
 

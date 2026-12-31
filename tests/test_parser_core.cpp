@@ -287,8 +287,7 @@ void test_fastq_quality_and_gzip(const fs::path& root) {
     const fs::path dir = make_subdir(root, "fastq_qual");
     const fs::path fq = dir / "reads.fq";
     const fs::path fq_gz = dir / "reads.fq.gz";
-    // Include '@', '>', and '+' as leading Phred+33 quality characters to ensure
-    // header pre-advance never confuses quality characters with record headers.
+    // Leading '@', '>', and '+' Phred+33 scores must not be confused with record headers.
     const std::string fq_content =
         "@read1 lane=1\nACGTN\n+\n@>+!~\n"
         "@read2\ntgca\n+\n+@>I\n";
@@ -368,10 +367,48 @@ void test_gzip_truncation_and_corruption(const fs::path& root) {
     {
         const fs::path trunc_gz = dir / "trunc.fa.gz";
         write_bytes(trunc_gz, gz_bytes.substr(0, gz_bytes.size() / 2));
+
+        std::vector<int64_t> committed_lengths;
+        std::vector<int8_t> buf;
         expect_throws(
-            [&]() { load_for_test(trunc_gz.string()); },
+            [&]() {
+                fasta_detail::parse_fasta_fastq_stream(
+                    trunc_gz.string(),
+                    fasta_detail::ParserConfig{},
+                    [&](int64_t len, bool, bool) {
+                        buf.resize(static_cast<size_t>(len));
+                        fasta_detail::RecordBuffers b;
+                        b.sequence = buf.data();
+                        return b;
+                    },
+                    [&](fasta_detail::ParsedRecordMeta&& meta, bool keep) {
+                        if (keep) {
+                            committed_lengths.push_back(meta.length);
+                        }
+                    });
+            },
             "Truncated gzip stream",
-            "truncated_gzip");
+            "truncated_gzip_no_partial_commit");
+        for (int64_t len : committed_lengths) {
+            CHECK(len == 200'000);
+        }
+    }
+
+    {
+        std::string fq_payload;
+        for (int i = 0; i < 200; ++i) {
+            fq_payload += "@r" + std::to_string(i) + "\n" + std::string(100, 'A') +
+                          "\n+\n" + std::string(100, 'I') + "\n";
+        }
+        const fs::path fq_ok_gz = dir / "ok.fq.gz";
+        write_gzip(fq_ok_gz, fq_payload);
+        const std::string fq_gz_bytes = read_bytes(fq_ok_gz);
+        const fs::path fq_trunc_gz = dir / "trunc.fq.gz";
+        write_bytes(fq_trunc_gz, fq_gz_bytes.substr(0, fq_gz_bytes.size() / 2));
+        expect_throws(
+            [&]() { load_for_test(fq_trunc_gz.string()); },
+            "Truncated gzip stream",
+            "truncated_fastq_gzip_root_cause");
     }
 
     {
@@ -389,7 +426,6 @@ void test_gzip_truncation_and_corruption(const fs::path& root) {
 void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
     const fs::path dir = make_subdir(root, "format_integrity");
 
-    // 1. FASTA record with '+' line followed by equal-length line (previously silently misparsed as FASTQ!)
     {
         const fs::path p = dir / "plus_eq_fasta.fa";
         write_bytes(p, ">c0\nACGT\n+notfastq\nGGGG\n");
@@ -400,7 +436,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("unexpected '+' line") != std::string::npos);
     }
 
-    // 2. FASTA record with '+' line followed by different-length line (kseq returns -2 on '>' header)
     {
         const fs::path p = dir / "plus_neq_fasta.fa";
         write_bytes(p, ">c0\nACGT\n+notfastq\nGG\n");
@@ -411,7 +446,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("unexpected '+' line") != std::string::npos);
     }
 
-    // 3. FASTA record ending with '+' at EOF
     {
         const fs::path p = dir / "plus_eof_fasta.fa";
         write_bytes(p, ">c0\nACGT\n+");
@@ -421,7 +455,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
             "fasta_plus_eof");
     }
 
-    // 4. Single-record FASTQ cut before '+'
     {
         const fs::path p = dir / "trunc_single.fq";
         write_bytes(p, "@r0\nACGTACGT");
@@ -431,7 +464,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
             "single_fastq_cut_before_plus");
     }
 
-    // 5. Multi-record FASTQ cut inside read 2 sequence line
     {
         const fs::path p = dir / "trunc_multi_seq.fq";
         write_bytes(p, "@r0\nACGT\n+\nIIII\n@r1\nACGT");
@@ -442,7 +474,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("'r1'") != std::string::npos);
     }
 
-    // 6. Multi-record FASTQ cut right after header '@r1' (zero sequence bytes)
     {
         const fs::path p = dir / "trunc_multi_hdr.fq";
         write_bytes(p, "@r0\nACGT\n+\nIIII\n@r1");
@@ -453,7 +484,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("'r1'") != std::string::npos);
     }
 
-    // 7. FASTQ cut inside quality line (qual shorter than seq -> kseq_read returns -2)
     {
         const fs::path p = dir / "trunc_qual.fq";
         write_bytes(p, "@r0\nACGT\n+\nIIII\n@r1\nACGT\n+\nII");
@@ -464,7 +494,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("'r1'") != std::string::npos);
     }
 
-    // 8. Mixed FASTA followed by complete FASTQ: must blame 'r1', NEVER 'c0'!
     {
         const fs::path p = dir / "mixed_fa_fq.fa";
         write_bytes(p, ">c0\nACGT\n@r1\nTGCA\n+\nIIII\n");
@@ -476,7 +505,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("'c0'") == std::string::npos);
     }
 
-    // 9. Mixed FASTA followed by truncated FASTQ: must still blame 'r1', NEVER 'c0'!
     {
         const fs::path p = dir / "mixed_fa_trunc_fq.fa";
         write_bytes(p, ">c0\nACGT\n@r1\nTGCA");
@@ -488,7 +516,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("'c0'") == std::string::npos);
     }
 
-    // 10. Mixed FASTQ followed by FASTA: must blame 'c1'!
     {
         const fs::path p = dir / "mixed_fq_fa.fq";
         write_bytes(p, "@r0\nACGT\n+\nIIII\n>c1\nTGCA\n");
@@ -500,7 +527,6 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
         CHECK(msg.find("'r0'") == std::string::npos);
     }
 
-    // 11. Dangling bare '>' or '@' at EOF
     {
         const fs::path p1 = dir / "dangling_gt.fa";
         write_bytes(p1, ">c0\nACGT\n>");
@@ -515,6 +541,106 @@ void test_fasta_plus_lines_and_mixed_format_attribution(const fs::path& root) {
             [&]() { load_for_test(p2.string()); },
             "Mixed FASTA/FASTQ format",
             "dangling_at_in_fasta_eof");
+    }
+}
+
+void test_crlf_bom_and_strict_framing(const fs::path& root) {
+    const fs::path dir = make_subdir(root, "crlf_and_framing");
+
+    {
+        const fs::path crlf_fa = dir / "crlf_blank.fa";
+        write_bytes(crlf_fa, "\xEF\xBB\xBF\r\n>chr1 \r\n\r\nAC\r\n\r\nGT\r\n");
+        const auto recs = load_for_test(crlf_fa.string());
+        CHECK(recs.size() == 1);
+        CHECK(recs[0].id == "chr1");
+        CHECK(recs[0].comment.empty());
+        const std::vector<int8_t> expected = {0, 1, 2, 3};
+        CHECK(recs[0].sequence == expected);
+    }
+
+    {
+        const fs::path crlf_fq = dir / "crlf.fq";
+        write_bytes(crlf_fq, "@r1 \r\nACGT\r\n+\r\nIIII\r\n\r\n@r2\r\nA\r\n+\r\n!\r\n");
+        const auto recs = load_for_test(crlf_fq.string());
+        CHECK(recs.size() == 2);
+        CHECK(recs[0].comment.empty());
+        CHECK(recs[0].length == 4);
+        CHECK(recs[1].length == 1);
+        CHECK(recs[1].quality == std::vector<uint8_t>{0});
+    }
+
+    {
+        const fs::path html_fa = dir / "error_page.fa";
+        write_bytes(html_fa, "<html>\n<body>404 Not Found</body>\nACGT\n");
+        expect_throws(
+            [&]() { load_for_test(html_fa.string()); },
+            "unexpected non-header content",
+            "html_not_fasta");
+    }
+
+    {
+        const fs::path head_cut = dir / "head_cut.fa";
+        write_bytes(head_cut, "ACGTACGT\n>chr2\nTGCA\n");
+        expect_throws(
+            [&]() { load_for_test(head_cut.string()); },
+            "unexpected non-header content",
+            "head_truncated_fasta");
+    }
+
+    {
+        const fs::path bad_bom = dir / "bad_bom.fa";
+        write_bytes(bad_bom, "\xEF\x00>chr1\nACGT\n");
+        expect_throws(
+            [&]() { load_for_test(bad_bom.string()); },
+            "unexpected non-header content",
+            "invalid_utf8_bom");
+    }
+
+    {
+        const fs::path extra_qual = dir / "extra_qual.fq";
+        write_bytes(extra_qual, "@r1\nACGT\n+\nIIII\nGGGG\n@r2\nTGCA\n+\nIIII\n");
+        expect_throws(
+            [&]() { load_for_test(extra_qual.string()); },
+            "unexpected trailing content after quality string",
+            "fastq_extra_quality_line");
+    }
+
+    {
+        const fs::path empty_id = dir / "empty_id.fa";
+        write_bytes(empty_id, ">\nACGT\n");
+        expect_throws(
+            [&]() { load_for_test(empty_id.string()); },
+            "empty record identifier",
+            "empty_fasta_id");
+
+        const fs::path space_id = dir / "space_id.fa";
+        write_bytes(space_id, "> comment without id\nACGT\n");
+        expect_throws(
+            [&]() { load_for_test(space_id.string()); },
+            "empty record identifier",
+            "whitespace_after_header_char");
+
+        const fs::path dangling_nl = dir / "dangling_nl.fa";
+        write_bytes(dangling_nl, ">c0\nACGT\n>\n");
+        expect_throws(
+            [&]() { load_for_test(dangling_nl.string()); },
+            "empty record identifier",
+            "dangling_gt_newline_eof");
+    }
+
+    {
+        const fs::path simple_fa = dir / "simple.fa";
+        write_bytes(simple_fa, ">c0\nACGT\n");
+        expect_throws(
+            [&]() {
+                fasta_detail::parse_fasta_fastq_stream(
+                    simple_fa.string(),
+                    fasta_detail::ParserConfig{},
+                    [](int64_t, bool, bool) { return fasta_detail::RecordBuffers{}; },
+                    [](fasta_detail::ParsedRecordMeta&&, bool) {});
+            },
+            "null destination buffer",
+            "null_buffer_guard");
     }
 }
 
@@ -588,7 +714,6 @@ void test_config_and_file_errors(const fs::path& root) {
 }
 
 void test_multithreaded_safety(const fs::path& root) {
-    // Completely self-contained fixtures (no ordering dependency on earlier test suites).
     const fs::path dir = make_subdir(root, "mt_safety");
     const fs::path ok_gz = dir / "mt_ok.fa.gz";
     const fs::path trunc_gz = dir / "mt_trunc.fa.gz";
@@ -651,11 +776,12 @@ int main() {
         test_fastq_quality_and_gzip(tmp_dir.path);
         test_gzip_truncation_and_corruption(tmp_dir.path);
         test_fasta_plus_lines_and_mixed_format_attribution(tmp_dir.path);
+        test_crlf_bom_and_strict_framing(tmp_dir.path);
         test_invalid_iupac_and_skip_records(tmp_dir.path);
         test_config_and_file_errors(tmp_dir.path);
         test_multithreaded_safety(tmp_dir.path);
 
-        std::cout << "[PASS] All 8 C++ parser core unit test suites passed.\n";
+        std::cout << "[PASS] All 9 C++ parser core unit test suites passed.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[FAIL] " << e.what() << "\n";
