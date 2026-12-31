@@ -1,0 +1,31 @@
+# Build directories
+/build/
+/cmake-build-*/
+/_skbuild/
+/dist/
+/*.egg-info/
+
+# IDE & Editor files
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+
+# Nix & local environment artifacts
+/.nix-profile*
+/.nix-nvidia-libs/
+/.env_cache.sh
+/result
+/result-*
+
+# Local scratch space
+/scratchpad/
+
+# Python caches & compiled extensions
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.so
+*.pyd
