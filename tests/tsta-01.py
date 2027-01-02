@@ -1,5 +1,9 @@
+from __future__ import annotations
+
 import argparse
+import gzip
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -7,6 +11,19 @@ from pathlib import Path
 import torch
 
 import fasta_tensor_loader as ftl
+
+GENOMIC_EXTENSIONS = (
+    "*.fasta",
+    "*.fa",
+    "*.fna",
+    "*.fasta.gz",
+    "*.fa.gz",
+    "*.fna.gz",
+    "*.fastq",
+    "*.fq",
+    "*.fastq.gz",
+    "*.fq.gz",
+)
 
 
 def find_fasta_file(target_path: str) -> str:
@@ -19,19 +36,7 @@ def find_fasta_file(target_path: str) -> str:
         print(f"[+] Using genomic file directly: {path}")
         return str(path)
 
-    extensions = (
-        "*.fasta",
-        "*.fa",
-        "*.fna",
-        "*.fasta.gz",
-        "*.fa.gz",
-        "*.fastq",
-        "*.fq",
-        "*.fastq.gz",
-        "*.fq.gz",
-    )
-
-    for ext in extensions:
+    for ext in GENOMIC_EXTENSIONS:
         found_files = sorted(path.rglob(ext))
         if found_files:
             selected_file = found_files[0]
@@ -39,8 +44,26 @@ def find_fasta_file(target_path: str) -> str:
             return str(selected_file)
 
     raise FileNotFoundError(
-        f"No FASTA/FASTQ files ({', '.join(extensions)}) found under: '{path}'"
+        f"No FASTA/FASTQ files ({', '.join(GENOMIC_EXTENSIONS)}) found under: '{path}'"
     )
+
+
+def write_temp_fixtures(tmp_dir: Path) -> list[str]:
+    """Create temporary synthetic FASTA and gzipped FASTQ fixtures."""
+    fasta_path = tmp_dir / "synthetic.fa"
+    fasta_path.write_text(
+        ">contig_0 synthetic\nACGTacgtNRyW\n>contig_1\nTGCAuacg\n",
+        encoding="ascii",
+    )
+
+    fastq_gz_path = tmp_dir / "synthetic.fq.gz"
+    fastq_payload = (
+        "@read_0 lane=1\nACGTN\n+\n@>+!~\n"
+        "@read_1\ntgca\n+\n+@>I\n"
+    ).encode("ascii")
+    fastq_gz_path.write_bytes(gzip.compress(fastq_payload))
+
+    return [str(fasta_path), str(fastq_gz_path)]
 
 
 def test_loader_roundtrip(fasta_path: str, use_cuda: bool = False) -> None:
@@ -112,13 +135,18 @@ def test_gil_release(fasta_path: str) -> None:
     print(f"[OK] Multithreaded concurrency completed in {total_time:.4f}s.")
 
 
+def run_suite(fasta_path: str, use_cuda: bool = False) -> None:
+    test_loader_roundtrip(fasta_path, use_cuda=use_cuda)
+    test_gil_release(fasta_path)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Integration test script for fasta_tensor_loader.")
     parser.add_argument(
         "--path",
         type=str,
-        default=".",
-        help="Path to a FASTA/FASTQ file or directory to search (default: current directory).",
+        default=None,
+        help="Path to a FASTA/FASTQ file or directory to search (default: temporary synthetic fixtures).",
     )
     parser.add_argument(
         "--cuda",
@@ -128,9 +156,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     try:
-        target_file = find_fasta_file(args.path)
-        test_loader_roundtrip(target_file, use_cuda=args.cuda)
-        test_gil_release(target_file)
+        if args.path is not None:
+            run_suite(find_fasta_file(args.path), use_cuda=args.cuda)
+        else:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                print(f"[+] No --path specified; generating synthetic fixtures in {tmp_dir}")
+                for fixture_path in write_temp_fixtures(Path(tmp_dir)):
+                    run_suite(fixture_path, use_cuda=args.cuda)
     except Exception as exc:
         print(f"[ERROR] Integration test failed: {exc}", file=sys.stderr)
         sys.exit(1)

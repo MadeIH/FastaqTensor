@@ -181,4 +181,14 @@ if(FASTA_BUILD_TESTS)
             Threads::Threads
     )
     add_test(NAME fasta_parser_core_test COMMAND fasta_parser_core_test)
+
+    if(TARGET fasta_tensor_loader_core)
+        add_executable(fasta_cuda_fallback_test tests/test_cuda_fallback.cpp)
+        target_compile_options(fasta_cuda_fallback_test
+            PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:${_FASTA_WARN_FLAGS}>
+        )
+        target_link_libraries(fasta_cuda_fallback_test PRIVATE fasta_tensor_loader_core)
+        add_test(NAME fasta_cuda_fallback_test COMMAND fasta_cuda_fallback_test)
+    endif()
 endif()

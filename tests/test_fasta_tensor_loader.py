@@ -55,6 +55,7 @@ def test_default_options_and_docstrings():
     assert opts.parse_quality is True
     assert opts.phred_offset == 33
     assert opts.skip_invalid_records is False
+    assert opts.on_cuda_error == "fallback"
 
     kw_opts = ftl.FastaLoadOptions(track_soft_mask=True, rna_mode=False, phred_offset=64)
     assert kw_opts.track_soft_mask is True
@@ -263,6 +264,100 @@ def test_multithreaded_gil_release(sample_fasta_gz: Path, sample_fastq_gz: Path)
         t.join()
 
     assert errors == []
+
+
+def test_on_cuda_error_option_values():
+    opts = ftl.FastaLoadOptions(on_cuda_error="raise")
+    assert opts.on_cuda_error == "raise"
+    assert "on_cuda_error='raise'" in repr(opts)
+    opts.on_cuda_error = "fallback"
+    assert opts.on_cuda_error == "fallback"
+
+    with pytest.raises(ValueError, match="on_cuda_error"):
+        ftl.FastaLoadOptions(on_cuda_error="ignore")
+    with pytest.raises(ValueError, match="on_cuda_error"):
+        opts.on_cuda_error = "ignore"
+
+
+def test_eager_options_validation_and_unicode_paths(tmp_path: Path):
+    with pytest.raises(IndexError, match="device_index"):
+        ftl.FastaLoadOptions(device_index=-1)
+    for bad_frac in (-0.1, 1.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="max_invalid_fraction"):
+            ftl.FastaLoadOptions(max_invalid_fraction=bad_frac)
+    for bad_phred in (-1, 127):
+        with pytest.raises(ValueError, match="phred_offset"):
+            ftl.FastaLoadOptions(phred_offset=bad_phred)
+
+    opts = ftl.FastaLoadOptions()
+    with pytest.raises(IndexError, match="device_index"):
+        opts.device_index = -5
+    assert opts.device_index == 0
+
+    for bad_frac in (-0.01, 2.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_invalid_fraction"):
+            opts.max_invalid_fraction = bad_frac
+    assert opts.max_invalid_fraction == 0.0
+
+    for bad_phred in (-1, 200):
+        with pytest.raises(ValueError, match="phred_offset"):
+            opts.phred_offset = bad_phred
+    assert opts.phred_offset == 33
+
+    unicode_fq = tmp_path / "échantillon_αβγ_配列.fq.gz"
+    unicode_fq.write_bytes(gzip.compress(b"@read_u\nACGT\n+\nIIII\n"))
+    for target in (unicode_fq, str(unicode_fq)):
+        recs = ftl.load_fasta_tensors(target)
+        assert len(recs) == 1
+        assert recs[0].id == "read_u"
+        assert recs[0].sequence.tolist() == [0, 1, 2, 3]
+
+    unicode_bad = tmp_path / "cassé_αβγ.fa"
+    unicode_bad.write_bytes(b"")
+    with pytest.raises(RuntimeError, match="cassé_αβγ\\.fa"):
+        ftl.load_fasta_tensors(unicode_bad)
+
+
+@pytest.mark.skipif(torch.cuda.is_available(), reason="needs a machine without a CUDA GPU")
+@pytest.mark.parametrize("pinned", [False, True])
+def test_missing_gpu_falls_back_to_cpu(sample_fastq_gz: Path, capfd, pinned: bool):
+    expected = ftl.load_fasta_tensors(sample_fastq_gz)
+    capfd.readouterr()
+    got = ftl.load_fasta_tensors(
+        sample_fastq_gz, ftl.FastaLoadOptions(to_cuda=True, pinned_memory=pinned)
+    )
+    assert "Falling back to CPU" in capfd.readouterr().err
+    assert [r.id for r in got] == [r.id for r in expected]
+    for a, b in zip(got, expected):
+        assert a.sequence.device.type == "cpu"
+        assert torch.equal(a.sequence, b.sequence)
+        assert torch.equal(a.quality, b.quality)
+
+
+@pytest.mark.skipif(torch.cuda.is_available(), reason="needs a machine without a CUDA GPU")
+def test_missing_gpu_raises_when_requested(sample_fastq_gz: Path):
+    opts = ftl.FastaLoadOptions(to_cuda=True, on_cuda_error="raise")
+    with pytest.raises(RuntimeError, match="CUDA"):
+        ftl.load_fasta_tensors(sample_fastq_gz, opts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
+def test_gpu_out_of_memory_falls_back_to_cpu(sample_fasta_gz: Path):
+    expected = ftl.load_fasta_tensors(sample_fasta_gz)
+    torch.cuda.empty_cache()
+    torch.cuda.set_per_process_memory_fraction(0.0)  # every new GPU allocation fails
+    try:
+        got = ftl.load_fasta_tensors(sample_fasta_gz, ftl.FastaLoadOptions(to_cuda=True))
+        with pytest.raises(RuntimeError):
+            ftl.load_fasta_tensors(
+                sample_fasta_gz, ftl.FastaLoadOptions(to_cuda=True, on_cuda_error="raise")
+            )
+    finally:
+        torch.cuda.set_per_process_memory_fraction(1.0)
+    assert len(got) == len(expected)
+    for a, b in zip(got, expected):
+        assert a.sequence.device.type == "cpu"
+        assert torch.equal(a.sequence, b.sequence)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")

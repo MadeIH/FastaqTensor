@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <torch/extension.h>
 #include <pybind11/pybind11.h>
@@ -8,6 +9,25 @@
 #include "fasta_tensor_loader.hpp"
 
 namespace py = pybind11;
+
+namespace {
+
+CudaErrorPolicy parse_cuda_error_policy(const std::string& value) {
+    if (value == "fallback") {
+        return CudaErrorPolicy::Fallback;
+    }
+    if (value == "raise") {
+        return CudaErrorPolicy::Raise;
+    }
+    throw std::invalid_argument(
+        "on_cuda_error must be 'fallback' or 'raise', got '" + value + "'");
+}
+
+const char* cuda_error_policy_name(CudaErrorPolicy policy) {
+    return policy == CudaErrorPolicy::Raise ? "raise" : "fallback";
+}
+
+} // namespace
 
 PYBIND11_MODULE(fasta_tensor_loader, m) {
     // Converting a torch::Tensor to Python dereferences type objects that only `import torch`
@@ -36,7 +56,8 @@ PYBIND11_MODULE(fasta_tensor_loader, m) {
                         bool rna_mode,
                         bool parse_quality,
                         int phred_offset,
-                        bool skip_invalid_records) {
+                        bool skip_invalid_records,
+                        const std::string& on_cuda_error) {
                 FastaLoadOptions opts;
                 opts.to_cuda = to_cuda;
                 opts.device_index = device_index;
@@ -48,6 +69,8 @@ PYBIND11_MODULE(fasta_tensor_loader, m) {
                 opts.parse_quality = parse_quality;
                 opts.phred_offset = phred_offset;
                 opts.skip_invalid_records = skip_invalid_records;
+                opts.on_cuda_error = parse_cuda_error_policy(on_cuda_error);
+                validate_fasta_load_options(opts);
                 return opts;
             }),
             py::kw_only(),
@@ -60,18 +83,51 @@ PYBIND11_MODULE(fasta_tensor_loader, m) {
             py::arg("rna_mode") = true,
             py::arg("parse_quality") = true,
             py::arg("phred_offset") = 33,
-            py::arg("skip_invalid_records") = false
+            py::arg("skip_invalid_records") = false,
+            py::arg("on_cuda_error") = "fallback"
         )
         .def_readwrite("to_cuda", &FastaLoadOptions::to_cuda)
-        .def_readwrite("device_index", &FastaLoadOptions::device_index)
+        .def_property(
+            "device_index",
+            [](const FastaLoadOptions& o) { return o.device_index; },
+            [](FastaLoadOptions& o, int value) {
+                FastaLoadOptions candidate = o;
+                candidate.device_index = value;
+                validate_fasta_load_options(candidate);
+                o.device_index = value;
+            })
         .def_readwrite("pinned_memory", &FastaLoadOptions::pinned_memory)
         .def_readwrite("non_blocking_dma", &FastaLoadOptions::non_blocking_dma)
-        .def_readwrite("max_invalid_fraction", &FastaLoadOptions::max_invalid_fraction)
+        .def_property(
+            "max_invalid_fraction",
+            [](const FastaLoadOptions& o) { return o.max_invalid_fraction; },
+            [](FastaLoadOptions& o, double value) {
+                FastaLoadOptions candidate = o;
+                candidate.max_invalid_fraction = value;
+                validate_fasta_load_options(candidate);
+                o.max_invalid_fraction = value;
+            })
         .def_readwrite("track_soft_mask", &FastaLoadOptions::track_soft_mask)
         .def_readwrite("rna_mode", &FastaLoadOptions::rna_mode)
         .def_readwrite("parse_quality", &FastaLoadOptions::parse_quality)
-        .def_readwrite("phred_offset", &FastaLoadOptions::phred_offset)
+        .def_property(
+            "phred_offset",
+            [](const FastaLoadOptions& o) { return o.phred_offset; },
+            [](FastaLoadOptions& o, int value) {
+                FastaLoadOptions candidate = o;
+                candidate.phred_offset = value;
+                validate_fasta_load_options(candidate);
+                o.phred_offset = value;
+            })
         .def_readwrite("skip_invalid_records", &FastaLoadOptions::skip_invalid_records)
+        .def_property(
+            "on_cuda_error",
+            [](const FastaLoadOptions& o) { return cuda_error_policy_name(o.on_cuda_error); },
+            [](FastaLoadOptions& o, const std::string& value) {
+                o.on_cuda_error = parse_cuda_error_policy(value);
+            },
+            "If the GPU is missing or fails while loading: 'fallback' warns and returns every "
+            "record on the CPU, 'raise' throws.")
         .def("__repr__", [](const FastaLoadOptions& o) {
             std::ostringstream oss;
             oss << "FastaLoadOptions(to_cuda=" << (o.to_cuda ? "True" : "False")
@@ -84,6 +140,7 @@ PYBIND11_MODULE(fasta_tensor_loader, m) {
                 << ", parse_quality=" << (o.parse_quality ? "True" : "False")
                 << ", phred_offset=" << o.phred_offset
                 << ", skip_invalid_records=" << (o.skip_invalid_records ? "True" : "False")
+                << ", on_cuda_error='" << cuda_error_policy_name(o.on_cuda_error) << "'"
                 << ")";
             return oss.str();
         });
@@ -115,7 +172,7 @@ PYBIND11_MODULE(fasta_tensor_loader, m) {
     m.def(
         "load_fasta_tensors",
         [](const std::filesystem::path& filepath, const FastaLoadOptions& options) {
-            return load_fasta_tensors(filepath.string(), options);
+            return load_fasta_tensors(filepath, options);
         },
         py::arg("filepath"),
         py::arg("options") = FastaLoadOptions{},

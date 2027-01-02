@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <torch/torch.h>
@@ -17,6 +18,12 @@ struct GenomicSequence {
     torch::Tensor soft_mask;     // bool: true for lowercase input bases (defined iff track_soft_mask)
 };
 
+// What to do when `to_cuda` is requested but the GPU is missing or fails while loading.
+enum class CudaErrorPolicy {
+    Fallback,  // warn and return every record on the CPU
+    Raise,     // throw
+};
+
 struct FastaLoadOptions {
     bool to_cuda = false;
     int device_index = 0;
@@ -28,10 +35,13 @@ struct FastaLoadOptions {
     bool parse_quality = true;   // false skips FASTQ quality validation/allocation (~17% faster, 50% less tensor RAM)
     int phred_offset = 33;
     bool skip_invalid_records = false;
+    CudaErrorPolicy on_cuda_error = CudaErrorPolicy::Fallback;
 };
+
+void validate_fasta_load_options(const FastaLoadOptions& options);
 
 // Load plain or gzip-compressed FASTA/FASTQ records into contiguous PyTorch tensors.
 // Note: Plain FASTA truncated mid-sequence, multi-member .gz cut cleanly between members,
 // and trailing non-gzip bytes after a complete gzip trailer require external checksums to detect.
 std::vector<GenomicSequence> load_fasta_tensors(
-    const std::string& filepath, const FastaLoadOptions& options = FastaLoadOptions{});
+    const std::filesystem::path& filepath, const FastaLoadOptions& options = FastaLoadOptions{});

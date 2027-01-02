@@ -37,6 +37,7 @@ import fasta_tensor_loader as ftl
 
 opts = ftl.FastaLoadOptions(
     to_cuda=False,          # Keep dataset tensors on CPU by default
+    on_cuda_error="fallback",  # With to_cuda=True: "fallback" to CPU, or "raise"
     track_soft_mask=True,   # Optional bool tensor for lowercase soft-masked bases
     parse_quality=True,     # Decode FASTQ Phred scores into uint8 tensor
 )
@@ -51,6 +52,10 @@ for rec in records:
 
 - **FASTQ Quality Decoding Cost (`parse_quality=True`):** Validating and decoding Phred quality strings is enabled by default for FASTQ inputs. On short-read FASTQ (`200k × 100 bp`), quality decoding adds **~17% parse time** and **doubles per-record tensor memory** (`1 byte/bp` `int8` sequence + `1 byte/bp` `uint8` quality on host or GPU). Set `parse_quality=False` (or `--no-quality` on the CLI) when downstream models only consume nucleotide sequences.
 - **CPU & Pinned Memory Defaults:** Both `to_cuda` and `pinned_memory` default to `False` so loading multi-gigabyte corpora neither exhausts GPU VRAM nor page-locks host RAM unintentionally.
+
+## GPU Failure & CPU Fallback
+
+With `to_cuda=True`, if the GPU is missing or fails while loading (for example, out of memory), the loader prints a warning to stderr and returns **every** record on the CPU, never a mix of devices. Check `rec.sequence.device` to see where the data ended up. Use `on_cuda_error="raise"` (or `--on-cuda-error raise`) to stop instead. A `device_index` that does not exist on a working CUDA setup is always an error, and failures after loading are up to the calling code.
 
 ## Data Integrity & Format-Level Truncation Limits
 

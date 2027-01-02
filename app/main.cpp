@@ -17,6 +17,8 @@ void print_usage(const char* prog) {
               << "Options:\n"
               << "  --cuda                Transfer loaded tensors to CUDA GPU\n"
               << "  --device <int>        CUDA device index (default: 0)\n"
+              << "  --on-cuda-error <fallback|raise>\n"
+              << "                        If the GPU is missing or fails: load on CPU, or stop (default: fallback)\n"
               << "  --pinned              Use CUDA pinned host memory\n"
               << "  --sync-dma            Disable non-blocking H2D DMA\n"
               << "  --soft-mask           Emit boolean soft-mask tensor for lowercase bases\n"
@@ -110,6 +112,15 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("--device requires an integer argument");
                 }
                 options.device_index = parse_int_arg("--device", argv[++i]);
+            } else if (arg == "--on-cuda-error") {
+                const std::string value = (i + 1 < argc) ? argv[++i] : "";
+                if (value == "fallback") {
+                    options.on_cuda_error = CudaErrorPolicy::Fallback;
+                } else if (value == "raise") {
+                    options.on_cuda_error = CudaErrorPolicy::Raise;
+                } else {
+                    throw std::invalid_argument("--on-cuda-error requires 'fallback' or 'raise'");
+                }
             } else if (arg == "--pinned") {
                 options.pinned_memory = true;
             } else if (arg == "--sync-dma") {
@@ -149,7 +160,17 @@ int main(int argc, char** argv) {
         std::vector<GenomicSequence> contigs = load_fasta_tensors(filepath, options);
 
         if (options.to_cuda && torch::cuda::is_available()) {
-            torch::cuda::synchronize(options.device_index);
+            try {
+                torch::cuda::synchronize(options.device_index);
+            } catch (const c10::Error& e) {
+                const std::string reason = e.what_without_backtrace();
+                if (!contigs.empty() && contigs[0].sequence.is_cuda()) {
+                    throw std::runtime_error("CUDA failed while finishing GPU copies: " + reason);
+                }
+                // The loader already fell back to CPU, so the records are intact.
+                std::cerr << "[Warning] CUDA synchronize failed (" << reason
+                          << "). Records are on the CPU.\n";
+            }
         }
 
         const auto end_time = std::chrono::steady_clock::now();

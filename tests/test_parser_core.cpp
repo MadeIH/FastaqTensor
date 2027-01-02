@@ -78,7 +78,7 @@ struct TestRecord {
 };
 
 std::vector<TestRecord> load_for_test(
-    const std::string& path, const fasta_detail::ParserConfig& cfg = fasta_detail::ParserConfig{}) {
+    const fs::path& path, const fasta_detail::ParserConfig& cfg = fasta_detail::ParserConfig{}) {
     std::vector<TestRecord> records;
     std::vector<int8_t> staged_seq;
     std::vector<uint8_t> staged_qual;
@@ -710,6 +710,21 @@ void test_config_and_file_errors(const fs::path& root) {
             [&]() { load_for_test(empty_fa.string(), cfg); },
             "phred_offset",
             "bad_phred_offset");
+    }
+
+    {
+        const fs::path unicode_fa = dir / fs::u8path("échantillon_αβγ.fa");
+        write_bytes(unicode_fa, ">u1\nACGT\n");
+        const auto recs = load_for_test(unicode_fa);
+        CHECK(recs.size() == 1);
+        CHECK(recs[0].id == "u1");
+
+        const fs::path unicode_empty = dir / fs::u8path("vide_αβγ.fa");
+        write_bytes(unicode_empty, "");
+        expect_throws(
+            [&]() { load_for_test(unicode_empty); },
+            "vide_αβγ.fa",
+            "unicode_path_in_error_message");
     }
 }
 

@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -111,6 +112,23 @@ struct GzFileDeleter {
 };
 using UniqueGzFile = std::unique_ptr<gzFile, GzFileDeleter>;
 
+inline UniqueGzFile open_gz_file(const std::filesystem::path& filepath) {
+#if defined(_WIN32)
+    return UniqueGzFile(gzopen_w(filepath.c_str(), "rb"));
+#else
+    return UniqueGzFile(gzopen(filepath.c_str(), "rb"));
+#endif
+}
+
+inline std::string path_to_utf8_display(const std::filesystem::path& filepath) {
+#if defined(_WIN32)
+    const auto u8 = filepath.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#else
+    return filepath.native();
+#endif
+}
+
 struct KseqDeleter {
     void operator()(kseq_t* seq) const noexcept {
         if (seq) {
@@ -162,15 +180,17 @@ inline void validate_parser_config(const ParserConfig& cfg) {
 // `commit_fn(ParsedRecordMeta&&, bool keep)` receives `keep=false` for skipped invalid records.
 template <typename AllocateFn, typename CommitFn>
 size_t parse_fasta_fastq_stream(
-    const std::string& filepath,
+    const std::filesystem::path& filepath,
     const ParserConfig& cfg,
     AllocateFn&& allocate_fn,
     CommitFn&& commit_fn) {
     validate_parser_config(cfg);
 
-    UniqueGzFile fp(gzopen(filepath.c_str(), "rb"));
+    const std::string display_path = path_to_utf8_display(filepath);
+
+    UniqueGzFile fp = open_gz_file(filepath);
     if (!fp) {
-        throw std::runtime_error("I/O Trap: Unable to open file stream at: " + filepath);
+        throw std::runtime_error("I/O Trap: Unable to open file stream at: " + display_path);
     }
 
     CheckedGzStream gz_stream;
@@ -190,21 +210,21 @@ size_t parse_fasta_fastq_stream(
                                            : (final_msg != nullptr ? std::string(final_msg)
                                                                    : std::string("unknown zlib error"));
             throw std::runtime_error(
-                "Stream read / decompression error in file '" + filepath + "': " + detail);
+                "Stream read / decompression error in file '" + display_path + "': " + detail);
         }
         if (gz_stream.truncated) {
             const std::string detail = !gz_stream.error_msg.empty()
                                            ? gz_stream.error_msg
                                            : std::string("unexpected end of file");
             throw std::runtime_error(
-                "Truncated gzip stream in file '" + filepath + "': " + detail);
+                "Truncated gzip stream in file '" + display_path + "': " + detail);
         }
         if (check_eof_err) {
             int final_err = Z_OK;
             const char* final_msg = gzerror(fp.get(), &final_err);
             if (final_err != Z_OK && final_err != Z_STREAM_END) {
                 throw std::runtime_error(
-                    "Stream error at EOF in file '" + filepath + "': " +
+                    "Stream error at EOF in file '" + display_path + "': " +
                     (final_msg != nullptr ? std::string(final_msg) : std::string("unknown zlib error")));
             }
         }
@@ -231,7 +251,7 @@ size_t parse_fasta_fastq_stream(
                 check_stream_health(false);
                 if (b1 != 0xBB || b2 != 0xBF) {
                     throw std::runtime_error(
-                        "Malformed FASTA/FASTQ file '" + filepath +
+                        "Malformed FASTA/FASTQ file '" + display_path +
                         "': unexpected non-header content before first '>' or '@' record.");
                 }
                 c = ks_getc(seq->f);
@@ -243,11 +263,11 @@ size_t parse_fasta_fastq_stream(
                     check_stream_health(false);
                     if (!has_format) {
                         throw std::runtime_error(
-                            "Malformed FASTA/FASTQ file '" + filepath +
+                            "Malformed FASTA/FASTQ file '" + display_path +
                             "': unexpected non-header content before first '>' or '@' record.");
                     }
                     throw std::runtime_error(
-                        "Malformed FASTQ file '" + filepath +
+                        "Malformed FASTQ file '" + display_path +
                         "': unexpected trailing content after quality string.");
                 }
                 c = ks_getc(seq->f);
@@ -280,7 +300,7 @@ size_t parse_fasta_fastq_stream(
 
         if (has_format && header_is_fastq != expected_is_fastq) {
             throw std::runtime_error(
-                "Mixed FASTA/FASTQ format in '" + filepath + "': encountered " +
+                "Mixed FASTA/FASTQ format in '" + display_path + "': encountered " +
                 (header_is_fastq ? "FASTQ" : "FASTA") + " record '" +
                 std::string(record_id_view) + "' ('" +
                 static_cast<char>(active_header_char) + "' header) in a " +
@@ -290,18 +310,18 @@ size_t parse_fasta_fastq_stream(
         if (record_id_view.empty()) {
             throw std::runtime_error(
                 std::string("Malformed ") + (header_is_fastq ? "FASTQ" : "FASTA") +
-                " record header (empty record identifier) in '" + filepath + "'.");
+                " record header (empty record identifier) in '" + display_path + "'.");
         }
 
         if (!header_is_fastq && record_is_fastq) {
             throw std::runtime_error(
                 "Malformed FASTA record '" + std::string(record_id_view) + "' in '" +
-                filepath + "': encountered unexpected '+' line inside '>' FASTA record.");
+                display_path + "': encountered unexpected '+' line inside '>' FASTA record.");
         }
         if (header_is_fastq && !record_is_fastq) {
             throw std::runtime_error(
                 "Truncated or malformed FASTQ record (missing '+' separator/quality string) in '" +
-                filepath + "' at record '" + std::string(record_id_view) + "'.");
+                display_path + "' at record '" + std::string(record_id_view) + "'.");
         }
 
         if (!has_format) {
@@ -331,7 +351,7 @@ size_t parse_fasta_fastq_stream(
 
         if (record_is_fastq && static_cast<int64_t>(seq->qual.l) != seq_len) {
             throw std::runtime_error(
-                "Truncated or mismatched FASTQ quality string in '" + filepath +
+                "Truncated or mismatched FASTQ quality string in '" + display_path +
                 "' at record '" + std::string(record_id_view) + "'.");
         }
 
@@ -423,7 +443,8 @@ size_t parse_fasta_fastq_stream(
 
     check_stream_health(true);
     if (kseq_ret == -3) {
-        throw std::runtime_error("Stream read / decompression error in file '" + filepath + "'.");
+        throw std::runtime_error(
+            "Stream read / decompression error in file '" + display_path + "'.");
     }
 
     if (kseq_ret == -2) {
@@ -431,41 +452,42 @@ size_t parse_fasta_fastq_stream(
             (seq->name.s != nullptr) ? std::string(seq->name.s, seq->name.l) : std::string{};
         if (has_format && (active_header_char == '@') != expected_is_fastq) {
             throw std::runtime_error(
-                "Mixed FASTA/FASTQ format in '" + filepath + "': encountered " +
+                "Mixed FASTA/FASTQ format in '" + display_path + "': encountered " +
                 ((active_header_char == '@') ? "FASTQ" : "FASTA") + " record '" +
                 rec_id + "' ('" + static_cast<char>(active_header_char) +
                 "' header) in a " + (expected_is_fastq ? "FASTQ" : "FASTA") + " file.");
         }
         if (active_header_char == '>') {
             throw std::runtime_error(
-                "Malformed FASTA record '" + rec_id + "' in '" + filepath +
+                "Malformed FASTA record '" + rec_id + "' in '" + display_path +
                 "': encountered unexpected '+' line inside '>' FASTA record.");
         }
         throw std::runtime_error(
-            "Truncated or mismatched FASTQ quality string in '" + filepath +
+            "Truncated or mismatched FASTQ quality string in '" + display_path +
             "' at record '" + rec_id + "'.");
     }
 
     if (header_consumed_before_eof) {
         if (has_format && (active_header_char == '@') != expected_is_fastq) {
             throw std::runtime_error(
-                "Mixed FASTA/FASTQ format in '" + filepath + "': encountered dangling '" +
+                "Mixed FASTA/FASTQ format in '" + display_path + "': encountered dangling '" +
                 std::string(1, static_cast<char>(active_header_char)) +
                 "' header at EOF in a " + (expected_is_fastq ? "FASTQ" : "FASTA") + " file.");
         }
         throw std::runtime_error(
             "Truncated record header ('" +
             std::string(1, static_cast<char>(active_header_char)) +
-            "' at end of file) in '" + filepath + "'.");
+            "' at end of file) in '" + display_path + "'.");
     }
 
     if (kseq_ret < -1) {
         throw std::runtime_error(
-            "Unexpected parser failure (" + std::to_string(kseq_ret) + ") in '" + filepath + "'.");
+            "Unexpected parser failure (" + std::to_string(kseq_ret) + ") in '" + display_path +
+            "'.");
     }
 
     if (accepted_records == 0) {
-        throw std::runtime_error("No valid sequences found in file: " + filepath);
+        throw std::runtime_error("No valid sequences found in file: " + display_path);
     }
 
     return accepted_records;

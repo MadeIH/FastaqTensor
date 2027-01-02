@@ -135,7 +135,7 @@
           '';
         };
 
-        default = self.devShells.${system}.gpu;
+        default = self.devShells.${system}.cpu;
       };
     };
 }
