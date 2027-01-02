@@ -16,6 +16,7 @@
 /.nix-profile*
 /.nix-nvidia-libs/
 /.env_cache.sh
+/.venv/
 /result
 /result-*
 

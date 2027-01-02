@@ -23,6 +23,7 @@ def _collect_cmake_prefix_paths():
 def _cmake_configure_args(extdir, build_type):
     cmake_args = [
         f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
+        f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{build_type.upper()}={extdir}",
         f"-DPython3_EXECUTABLE={sys.executable}",
         f"-DCMAKE_BUILD_TYPE={build_type}",
         f"-DCMAKE_PREFIX_PATH={';'.join(_collect_cmake_prefix_paths())}",

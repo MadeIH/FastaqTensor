@@ -22,6 +22,15 @@ pip install --no-build-isolation -e ".[dev]"
 pytest
 ```
 
+Inside `nix develop`, the Python environment is read-only and has no `pip`, so a bare `pip` may be one from outside the shell. Create a virtual environment first:
+
+```bash
+python -m venv --system-site-packages .venv
+source .venv/bin/activate
+python -m pip install --no-build-isolation -e ".[dev]"
+python -m pytest
+```
+
 For standalone C++ / CMake builds (inside `nix develop` or an environment with LibTorch, pybind11, and zlib):
 
 ```bash

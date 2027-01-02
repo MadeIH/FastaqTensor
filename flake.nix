@@ -81,6 +81,9 @@
       devShells.${system} = {
         # Default stdenv matches the binary-cached CPU torch's libstdc++.
         cpu = pkgs.mkShell {
+          # Keep $PWD/outputs/out/lib out of the RUNPATH of everything built here.
+          NIX_NO_SELF_RPATH = 1;
+
           buildInputs = with pkgs; [
             cpuPythonEnv
             cpuTorch.dev
@@ -107,6 +110,9 @@
         };
 
         gpu = pkgs.mkShell.override { stdenv = pkgs.gcc13Stdenv; } {
+          # Keep $PWD/outputs/out/lib out of the RUNPATH of everything built here.
+          NIX_NO_SELF_RPATH = 1;
+
           buildInputs = commonBuildInputs ++ [ cudaEnv ] ++ cudaPackagesList;
 
           shellHook = ''
